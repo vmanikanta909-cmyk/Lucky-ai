@@ -1,0 +1,67 @@
+{
+  "project": "Lucky AI",
+  "version": "2.0-integrations",
+  "features": [
+    {
+      "name": "AI chat",
+      "status": "Implemented; Gemini key required"
+    },
+    {
+      "name": "SQLite memory/history/tasks",
+      "status": "Implemented locally"
+    },
+    {
+      "name": "Bot workflow planner",
+      "status": "Implemented; AI-generated plan, not fully autonomous chain"
+    },
+    {
+      "name": "Live trends",
+      "status": "Google Trends RSS connector added; relevance/data availability varies"
+    },
+    {
+      "name": "Video draft generation",
+      "status": "Basic text-card MP4 renderer added; FFmpeg required; no AI footage/voice/music"
+    },
+    {
+      "name": "YouTube OAuth",
+      "status": "OAuth flow added; Google Cloud client setup and user consent required"
+    },
+    {
+      "name": "YouTube upload",
+      "status": "API implementation added; OAuth required; private upload default"
+    },
+    {
+      "name": "YouTube analytics",
+      "status": "YouTube Analytics API added; OAuth/permissions required"
+    },
+    {
+      "name": "Auto scheduling",
+      "status": "SQLite queue + polling worker added; service must remain awake; OAuth required"
+    },
+    {
+      "name": "Backup",
+      "status": "SQLite backup/download implemented"
+    },
+    {
+      "name": "Self repair",
+      "status": "Safe repair proposal only; no auto code changes"
+    },
+    {
+      "name": "App builder",
+      "status": "AI planning assistance only; isolated code execution sandbox not included"
+    },
+    {
+      "name": "Voice assistant",
+      "status": "Browser microphone/speech only; no iOS background wake word"
+    }
+  ],
+  "external_setup_needed": [
+    "Gemini API key",
+    "Google Cloud OAuth client ID/secret",
+    "YouTube Data API v3 + YouTube Analytics API enabled",
+    "OAuth consent and redirect URI",
+    "FFmpeg installed for MP4 renderer",
+    "Persistent hosting disk for durable SQLite/token/schedule"
+  ],
+  "integration_note": "Unified Lucky AI dashboard incorporates the 13-feature Lucky AI bundle and JARVIS-style intelligent assistant/bot workflow. Source ZIPs retained under source_reference for reference; run only this unified project."
+}
