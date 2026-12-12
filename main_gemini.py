@@ -1,4 +1,4 @@
-import os, sqlite3, json, datetime
+import os, sqlite3, json, datetime, difflib, ast, secrets
 from pathlib import Path
 from typing import Optional
 import httpx
@@ -10,10 +10,30 @@ from pydantic import BaseModel, Field
 from integrations import init_tables, oauth_url, oauth_callback, yt_client, youtube_upload, youtube_analytics, trends, create_text_video
 
 load_dotenv()
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+RETIRED_GEMINI_MODELS = {"gemini-2.5-flash", "gemini-2.5-flash-lite"}
+
+def active_gemini_model() -> str:
+    """Use Gemini 3.5 Flash-Lite by default and avoid retired 2.5 model overrides."""
+    configured = os.getenv("GEMINI_MODEL", "").strip()
+    if not configured or configured in RETIRED_GEMINI_MODELS:
+        return DEFAULT_GEMINI_MODEL
+    return configured
+
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.getenv("LUCKYAI_DB_PATH", str(ROOT / "luckyai.db"))).resolve()
 app = FastAPI(title="Lucky AI Personal Assistant", version="2.0.0")
 init_tables()
+
+
+def require_admin_token(token: Optional[str]) -> None:
+    """Protect credential changes and code repair on the public hosting URL."""
+    expected = os.getenv("LUCKYAI_ADMIN_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(503, "Owner protection is not configured. Add LUCKYAI_ADMIN_TOKEN in Render Environment first.")
+    if not token or not secrets.compare_digest(token, expected):
+        raise HTTPException(401, "Owner token is missing or incorrect. Enter the token configured in Render Environment.")
+
 
 class IntegrationConfigIn(BaseModel):
     gemini_api_key: str = ""
@@ -31,8 +51,9 @@ def integration_status():
             "analytics":"YouTube OAuth required" if not yt_client() else "Connected; request analytics to verify"}
 
 @app.post("/api/integrations/configure")
-def configure_integrations(payload: IntegrationConfigIn):
-    """Local/private setup UI. Secrets saved only on this backend, never returned to browser."""
+def configure_integrations(payload: IntegrationConfigIn, x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token")):
+    """Owner-only setup UI. Secrets are saved only on this backend, never returned to browser."""
+    require_admin_token(x_admin_token)
     updates={}
     if payload.gemini_api_key.strip():
         updates["GEMINI_API_KEY"]=payload.gemini_api_key.strip()
@@ -76,15 +97,25 @@ class MemoryIn(BaseModel):
 class TaskIn(BaseModel):
     title: str
 class RepairIn(BaseModel):
-    error_log: str
+    error_log: str = Field(min_length=1, max_length=12000)
     owner_approved: bool = False
+    repair_id: str = ""
+
+class RepairApplyIn(BaseModel):
+    repair_id: str = Field(min_length=1, max_length=100)
+    owner_approved: bool = False
+
+# Self-repair is deliberately approval-gated and restricted to a small allowlist.
+REPAIR_ALLOWLIST = {"main_gemini.py", "integrations.py"}
+REPAIR_PENDING = {}
+REPAIR_DIR = ROOT / "repair_backups"
 
 @app.get("/")
 def home(): return FileResponse(ROOT/"index.html")
 
 @app.get("/api/health")
 def health():
-    return {"status":"online","ai_configured":bool(os.getenv("GEMINI_API_KEY")),"database":"sqlite","time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"app_version":app.version}
+    return {"status":"online","ai_configured":bool(os.getenv("GEMINI_API_KEY")),"gemini_model":active_gemini_model(),"database":"sqlite","time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"app_version":app.version}
 
 @app.post("/api/chat")
 async def chat(payload: ChatIn):
@@ -98,7 +129,7 @@ async def chat(payload: ChatIn):
     answer=""
     key=os.getenv("GEMINI_API_KEY")
     if key:
-        model=os.getenv("GEMINI_MODEL","gemini-2.5-flash")
+        model=active_gemini_model()
         url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         contents=[]
         for item in recent:
@@ -114,8 +145,11 @@ async def chat(payload: ChatIn):
                 res.raise_for_status()
                 data=res.json()
                 answer="".join(part.get("text","") for part in data["candidates"][0]["content"]["parts"])
+        except httpx.HTTPStatusError as e:
+            detail = e.response.text[:500]
+            raise HTTPException(502, f"Gemini API error for model {model} ({e.response.status_code}): {detail}")
         except Exception as e:
-            raise HTTPException(502, f"Gemini API error: {str(e)[:300]}")
+            raise HTTPException(502, f"Gemini API error for model {model}: {str(e)[:300]}")
     else:
         answer="Gemini API key configured ಇಲ್ಲ. Render Environment ನಲ್ಲಿ GEMINI_API_KEY ಸೇರಿಸಿ. ನಾನು ಕನ್ನಡದಲ್ಲಿಯೂ ಸಹಾಯ ಮಾಡಬಹುದು."
     now=datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -147,7 +181,7 @@ async def bot_plan(payload: BotIn):
     answer=""
     mode="local-fallback"
     if key:
-        model=os.getenv("GEMINI_MODEL","gemini-2.5-flash")
+        model=active_gemini_model()
         url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         prompt=("You are Lucky AI's specialist bot team. Reply in the user's language, especially Kannada when requested. "
           "Produce an actionable, structured plan with: goal, assumptions, trend/data status, audience, hook, script, "
@@ -164,8 +198,11 @@ async def bot_plan(payload: BotIn):
                 data=res.json()
                 answer="".join(part.get("text","") for part in data["candidates"][0]["content"]["parts"])
                 mode="live-ai"
+        except httpx.HTTPStatusError as e:
+            detail = e.response.text[:500]
+            raise HTTPException(502,f"Gemini API error for model {model} ({e.response.status_code}): {detail}")
         except Exception as e:
-            raise HTTPException(502,f"Gemini API error: {str(e)[:250]}")
+            raise HTTPException(502,f"Gemini API error for model {model}: {str(e)[:250]}")
     else:
         answer=("Gemini API key configured ಇಲ್ಲ, ಆದ್ದರಿಂದ ಇದು ನಿಜವಾದ AI analysis ಅಲ್ಲ. "
           "Render Environment ನಲ್ಲಿ GEMINI_API_KEY ಸೇರಿಸಿ. "
@@ -191,7 +228,7 @@ def future_capabilities():
       {"name":"Bot team","status":"Planning endpoints available","description":"Master, trend, script, video-plan and analytics roles."},
       {"name":"Live social analytics","status":"Not connected","description":"Requires YouTube/Instagram OAuth and API access."},
       {"name":"Video creation/upload","status":"Not connected","description":"Requires rendering and platform integration; owner approval required."},
-      {"name":"Self repair","status":"Proposal only","description":"No automatic code editing or deployment."}
+      {"name":"Self repair","status":"Gemini proposal + owner-approved patch","description":"Allowlisted Python diff, syntax check and backup before applying; no automatic shell commands or deploy."}
     ]}
 
 @app.get("/api/history")
@@ -265,15 +302,150 @@ def list_backups():
     folder.mkdir(exist_ok=True)
     return [{"name":p.name,"size_bytes":p.stat().st_size} for p in sorted(folder.glob("luckyai-*.db"),reverse=True)]
 
-@app.post("/api/repair/propose")
-def propose_repair(payload:RepairIn):
-    # Safe by design: no arbitrary file edits or shell execution.
-    if not payload.error_log.strip(): raise HTTPException(400,"Please provide an error log")
-    return {"status":"proposal-only","owner_approval_required":True,
-            "proposal":"Inspect the traceback, identify the first application-owned frame, reproduce the issue in a test environment, then prepare a minimal patch and regression test.",
-            "note":"This endpoint never edits files, runs commands, or deploys fixes. A separate sandboxed patch/test/backup system is required for that."}
+def apply_unified_diff(original_text: str, patch_text: str) -> str:
+    """Apply a narrow unified diff after validating its context against the current file."""
+    src = original_text.splitlines(True)
+    lines = patch_text.splitlines(True)
+    hunks = []
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("@@"):
+            hunk = []
+            i += 1
+            while i < len(lines) and not lines[i].startswith("@@"):
+                if lines[i].startswith((" ", "+", "-")) or lines[i].startswith("\\\\"):
+                    hunk.append(lines[i])
+                else:
+                    raise ValueError("Malformed diff line")
+                i += 1
+            hunks.append(hunk)
+        else:
+            i += 1
+    if not hunks: raise ValueError("No diff hunks found")
+    # Work from the end so earlier line indexes remain valid.
+    changes = []
+    for hunk in hunks:
+        old = [x[1:] for x in hunk if x.startswith((" ","-"))]
+        new = [x[1:] for x in hunk if x.startswith((" ","+"))]
+        # Find exact context/deletion sequence; reject ambiguous or missing matches.
+        matches = [k for k in range(len(src)-len(old)+1) if src[k:k+len(old)] == old]
+        if len(matches) != 1: raise ValueError("Diff context does not uniquely match current source")
+        changes.append((matches[0],len(old),new))
+    for start,count,new in sorted(changes,reverse=True):
+        src[start:start+count]=new
+    return "".join(src)
 
-app.mount("/static",StaticFiles(directory=ROOT),name="static")
+@app.post("/api/repair/propose")
+async def propose_repair(payload: RepairIn, x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token")):
+    """Ask Gemini for a review and candidate patch; never apply it automatically."""
+    require_admin_token(x_admin_token)
+    error_log = payload.error_log.strip()
+    if not error_log:
+        raise HTTPException(400, "Please provide an error log")
+    key = os.getenv("GEMINI_API_KEY")
+    if not key:
+        raise HTTPException(503, "Gemini API key is not configured on the backend.")
+    model = active_gemini_model()
+    prompt = (
+        "You are a cautious Python/FastAPI debugging assistant. Analyze this traceback and suggest a minimal safe repair. "
+        "Do not propose shell commands, secrets, deleting data, changing authentication, or unrelated refactors. "
+        "Return JSON only with keys: summary, cause, steps, file, unified_diff. "
+        "file must be main_gemini.py or integrations.py. unified_diff must be a standard unified diff with ---/+++ headers and @@ hunks. "
+        "Include context and change only the named file. If no safe minimal diff is possible, return an empty unified_diff. Keep existing features. "
+        "The owner will review and approve; do not claim this fix was tested.\nERROR LOG:\n" + error_log
+    )
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            res = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                json={"contents":[{"role":"user","parts":[{"text":prompt}]}],
+                      "generationConfig":{"temperature":0.2,"maxOutputTokens":6000,
+                                         "responseMimeType":"application/json"}}
+            )
+            res.raise_for_status()
+            data = res.json()
+            raw = "".join(part.get("text","") for part in data["candidates"][0]["content"]["parts"])
+            proposal = json.loads(raw)
+    except httpx.HTTPStatusError as e:
+        detail = e.response.text[:500]
+        raise HTTPException(502, f"Gemini repair analysis failed ({e.response.status_code}): {detail}")
+    except Exception as e:
+        raise HTTPException(502, f"Could not parse Gemini repair proposal: {str(e)[:250]}")
+    filename = str(proposal.get("file",""))
+    patch_text = str(proposal.get("unified_diff",""))
+    if filename not in REPAIR_ALLOWLIST or not patch_text.strip():
+        return {"status":"analysis-only","summary":proposal.get("summary",""),
+                "cause":proposal.get("cause",""),"steps":proposal.get("steps",[]),
+                "note":"Gemini did not return a complete eligible file patch. No file was changed."}
+    if len(patch_text) > 30000:
+        raise HTTPException(413,"Proposed diff is too large.")
+    original = (ROOT / filename).read_text(encoding="utf-8")
+    try:
+        replacement = apply_unified_diff(original, patch_text)
+        if filename.endswith(".py"): ast.parse(replacement)
+    except Exception as e:
+        return {"status":"rejected","summary":proposal.get("summary",""),
+                "cause":proposal.get("cause",""),"note":f"Diff validation failed: {str(e)[:250]}. No file changed."}
+    repair_id = secrets.token_urlsafe(18)
+    REPAIR_PENDING[repair_id] = {"file":filename,"replacement":replacement,
+                                 "original_hash":__import__("hashlib").sha256(original.encode()).hexdigest(),
+                                 "summary":proposal.get("summary",""),"cause":proposal.get("cause",""),
+                                 "steps":proposal.get("steps",[])}
+    diff = patch_text[:20000]
+    return {"status":"patch-ready","repair_id":repair_id,"file":filename,
+            "summary":proposal.get("summary",""),"cause":proposal.get("cause",""),
+            "steps":proposal.get("steps",[]),"diff":diff[:20000],
+            "owner_approval_required":True,
+            "note":"Candidate only. Review the diff carefully; nothing has been changed yet."}
+
+@app.post("/api/repair/apply")
+def apply_repair(payload: RepairApplyIn, x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token")):
+    """Apply a reviewed patch only after explicit owner approval; create a backup first."""
+    require_admin_token(x_admin_token)
+    if not payload.owner_approved:
+        raise HTTPException(403,"Explicit owner approval is required.")
+    candidate = REPAIR_PENDING.get(payload.repair_id)
+    if not candidate:
+        raise HTTPException(404,"Repair proposal expired or not found. Analyze the error again.")
+    filename = candidate["file"]
+    if filename not in REPAIR_ALLOWLIST:
+        raise HTTPException(403,"File is not in the repair allowlist.")
+    target = ROOT / filename
+    current = target.read_text(encoding="utf-8")
+    digest = __import__("hashlib").sha256(current.encode()).hexdigest()
+    if digest != candidate["original_hash"]:
+        del REPAIR_PENDING[payload.repair_id]
+        raise HTTPException(409,"File changed since proposal. Please create a fresh proposal.")
+    replacement = candidate["replacement"]
+    if filename.endswith(".py"):
+        try: ast.parse(replacement)
+        except SyntaxError as e: raise HTTPException(400,f"Syntax check failed: {e}")
+    REPAIR_DIR.mkdir(parents=True,exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = REPAIR_DIR / f"{stamp}-{filename}.bak"
+    backup.write_text(current,encoding="utf-8")
+    temp = target.with_suffix(target.suffix+".repair.tmp")
+    temp.write_text(replacement,encoding="utf-8")
+    os.replace(temp,target)
+    del REPAIR_PENDING[payload.repair_id]
+    return {"status":"applied","file":filename,"backup":str(backup.relative_to(ROOT)),
+            "syntax_check":"passed" if filename.endswith(".py") else "not-applicable",
+            "note":"Patch applied after approval. Syntax was checked; full app tests and deployment are not automatic."}
+
+@app.get("/api/repair/status")
+def repair_status():
+    return {"mode":"Gemini-assisted proposal + owner-approved patch apply",
+            "enabled":bool(os.getenv("GEMINI_API_KEY") and os.getenv("LUCKYAI_ADMIN_TOKEN")),
+            "owner_token_configured":bool(os.getenv("LUCKYAI_ADMIN_TOKEN")),
+            "gemini_model":active_gemini_model(),
+            "automatic_shell_commands":False,"automatic_deploy":False,
+            "allowlisted_files":sorted(REPAIR_ALLOWLIST),
+            "pending_proposals":len(REPAIR_PENDING),
+            "backup_folder":"repair_backups",
+            "warning":"Use only on a private, authenticated instance. On Render, filesystem changes may be lost on redeploy; commit approved changes to GitHub for persistence."}
+
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
 # Optional external services: OAuth credentials and user consent are required.

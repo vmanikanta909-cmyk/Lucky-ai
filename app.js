@@ -1,5 +1,6 @@
 const $=id=>document.getElementById(id);
-async function api(path,opts={}){const r=await fetch('/api'+path,{headers:{'Content-Type':'application/json'},...opts});if(!r.ok){let msg;try{const j=await r.json();msg=j.detail||j.message||JSON.stringify(j)}catch{msg=await r.text()}throw new Error(msg||('HTTP '+r.status))}return r.json()}
+async function api(path,opts={}){const headers={'Content-Type':'application/json',...(opts.headers||{})};const r=await fetch('/api'+path,{...opts,headers});if(!r.ok){let msg;try{const j=await r.json();msg=j.detail||j.message||JSON.stringify(j)}catch{msg=await r.text()}throw new Error(msg||('HTTP '+r.status))}return r.json()}
+function ownerHeaders(){const token=$('ownerTokenInput')?.value.trim()||'';return token?{'X-Admin-Token':token}:{} }
 function addMsg(role,text){const el=document.createElement('div');el.className='msg '+role;const label=document.createElement('label');label.textContent=role==='user'?'YOU':'Lucky AI • AI';const p=document.createElement('p');p.textContent=text;el.append(label,p);$('chat').append(el);$('chat').scrollTop=$('chat').scrollHeight}
 async function send(text){text=(text||$('prompt').value).trim();if(!text)return;$('prompt').value='';addMsg('user',text);$('send').disabled=true;try{const r=await api('/chat',{method:'POST',body:JSON.stringify({message:text})});addMsg('bot',r.answer);if(r.mode==='local-fallback')$('aiStatus').textContent='API key required';speak(r.answer)}catch(e){addMsg('bot','Connection error: '+e.message)}finally{$('send').disabled=false}}
 function quick(t){send(t)}$('send').onclick=()=>send();$('prompt').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
@@ -29,6 +30,34 @@ if($('loadSchedules'))$('loadSchedules').onclick=async()=>{try{$('scheduleOutput
 
 // Integration setup UI: secrets are posted only to the Lucky AI backend.
 async function showIntegrationStatus(){try{const r=await api('/integrations/status');$('integrationStatus').textContent='Gemini API: '+(r.gemini?'Configured ✓':'Missing')+'\nGoogle OAuth client: '+(r.google_oauth?'Configured ✓':'Missing')+'\nYouTube account: '+(r.youtube_authorized?'Connected ✓':'Not authorized')+'\nFFmpeg: '+(r.ffmpeg?'Installed ✓':'Not installed')+'\nAnalytics: '+r.analytics+'\nVideo: '+r.video_renderer}catch(e){$('integrationStatus').textContent='Status error: '+e.message}}
-if($('saveIntegrationConfig'))$('saveIntegrationConfig').onclick=async()=>{try{$('integrationStatus').textContent='Saving secure settings…';let oauth='';const f=$('googleOAuthFile').files[0];if(f){if(f.size>1000000)throw new Error('OAuth JSON file must be under 1 MB');oauth=await f.text();JSON.parse(oauth)}const r=await api('/integrations/configure',{method:'POST',body:JSON.stringify({gemini_api_key:$('geminiKeyInput').value,google_oauth_json:oauth,youtube_redirect_uri:$('youtubeRedirectInput').value})});$('geminiKeyInput').value='';$('googleOAuthFile').value='';$('integrationStatus').textContent=r.message+'\nSaved fields: '+r.updated.join(', ')+'\nRestart required: '+r.restart_required;await showIntegrationStatus()}catch(e){$('integrationStatus').textContent='Setup error: '+e.message}};
+if($('saveIntegrationConfig'))$('saveIntegrationConfig').onclick=async()=>{try{$('integrationStatus').textContent='Saving secure settings…';let oauth='';const f=$('googleOAuthFile').files[0];if(f){if(f.size>1000000)throw new Error('OAuth JSON file must be under 1 MB');oauth=await f.text();JSON.parse(oauth)}const r=await api('/integrations/configure',{method:'POST',headers:ownerHeaders(),body:JSON.stringify({gemini_api_key:$('geminiKeyInput').value,google_oauth_json:oauth,youtube_redirect_uri:$('youtubeRedirectInput').value})});$('geminiKeyInput').value='';$('googleOAuthFile').value='';$('integrationStatus').textContent=r.message+'\nSaved fields: '+r.updated.join(', ')+'\nRestart required: '+r.restart_required;await showIntegrationStatus()}catch(e){$('integrationStatus').textContent='Setup error: '+e.message}};
 if($('integrationStatusRefresh'))$('integrationStatusRefresh').onclick=showIntegrationStatus;
 showIntegrationStatus();
+
+// Gemini-assisted, approval-gated self repair
+let pendingRepairId='';
+$('repairAnalyze').onclick=async()=>{
+ const errorLog=$('repairErrorLog').value.trim();
+ if(!errorLog){$('repairStatus').textContent='Paste an error log first.';return}
+ $('repairAnalyze').disabled=true;$('repairProposal').textContent='Gemini is analyzing the error and preparing a candidate diff…';
+ $('repairApproval').classList.add('hidden');pendingRepairId='';
+ try{
+  const r=await api('/repair/propose',{method:'POST',headers:ownerHeaders(),body:JSON.stringify({error_log:errorLog})});
+  $('repairProposal').textContent='Status: '+r.status+'\\nSummary: '+(r.summary||'')+'\\nCause: '+(r.cause||'')+'\\nSteps: '+JSON.stringify(r.steps||[])+'\\nFile: '+(r.file||'')+'\\n\\nDiff / details:\\n'+(r.diff||r.note||'No patch returned.');
+  if(r.status==='patch-ready'&&r.repair_id){pendingRepairId=r.repair_id;$('repairApproval').classList.remove('hidden')}
+  $('repairStatus').textContent=r.note||'Please review the proposal carefully.';
+ }catch(e){$('repairProposal').textContent='Repair analysis failed: '+e.message}
+ finally{$('repairAnalyze').disabled=false}
+};
+$('repairApply').onclick=async()=>{
+ if(!pendingRepairId||!$('repairApprove').checked){$('repairStatus').textContent='Review the patch and tick the approval checkbox first.';return}
+ $('repairApply').disabled=true;
+ try{const r=await api('/repair/apply',{method:'POST',headers:ownerHeaders(),body:JSON.stringify({repair_id:pendingRepairId,owner_approved:true})});
+ $('repairStatus').textContent='Repair applied to '+r.file+'\\nBackup: '+r.backup+'\\nSyntax check: '+r.syntax_check+'\\n'+r.note;
+ pendingRepairId='';$('repairApproval').classList.add('hidden');
+ }catch(e){$('repairStatus').textContent='Could not apply repair: '+e.message}
+ finally{$('repairApply').disabled=false}
+};
+
+async function loadRepairEngineStatus(){if(!$('repairEngineStatus'))return;try{const r=await api('/repair/status');$('repairEngineStatus').textContent='Self-Repair: '+(r.enabled?'READY':'NOT READY')+'\nModel: '+r.gemini_model+'\nOwner token: '+(r.owner_token_configured?'Configured':'Missing')+'\nMode: '+r.mode+'\nFiles allowed: '+r.allowlisted_files.join(', ')+'\nAutomatic shell/deploy: No';}catch(e){$('repairEngineStatus').textContent='Self-Repair status unavailable: '+e.message}}
+loadRepairEngineStatus();
