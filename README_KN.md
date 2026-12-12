@@ -12,12 +12,12 @@ pip install -r requirements.txt
 copy .env.example .env
 ```
 3. Edit `.env`; add Gemini key and Google OAuth values only if you use these services. Do not publish `.env` or API keys.
-4. Start: `uvicorn main:app --host 127.0.0.1 --port 8000`
+4. Start: `uvicorn main_gemini:app --host 127.0.0.1 --port 8000`
 5. Open `http://127.0.0.1:8000`; health check `/api/health`.
 
 ## Render deployment
 - Build command: `pip install -r requirements.txt`
-- Start command: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+- Start command: `uvicorn main_gemini:app --host 0.0.0.0 --port $PORT`
 - If project files are in a subfolder, set Render Root Directory to that folder. If they are at repo root, leave Root Directory empty.
 - Add environment variables in Render dashboard (never in GitHub): `GEMINI_API_KEY`, `GEMINI_MODEL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_REDIRECT_URI`.
 - Add a persistent disk and set `LUCKYAI_DB_PATH` to its mount path to retain SQLite DB and OAuth token across deploys. The OAuth token is stored locally in `youtube_token.json`; treat it as a secret.
@@ -44,7 +44,7 @@ copy .env.example .env
 
 ## Test commands
 ```bash
-python -m py_compile main.py integrations.py
+python -m py_compile main_gemini.py integrations.py
 python -m unittest discover -s tests -v
 node --check static/app.js
 ```

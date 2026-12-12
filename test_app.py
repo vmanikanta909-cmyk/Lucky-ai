@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
-import main
+import main_gemini as main
 
 class LuckyAITests(unittest.TestCase):
     def setUp(self):
