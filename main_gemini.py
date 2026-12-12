@@ -445,7 +445,9 @@ def repair_status():
             "backup_folder":"repair_backups",
             "warning":"Use only on a private, authenticated instance. On Render, filesystem changes may be lost on redeploy; commit approved changes to GitHub for persistence."}
 
-app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+STATIC_DIR = ROOT / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 # Optional external services: OAuth credentials and user consent are required.
